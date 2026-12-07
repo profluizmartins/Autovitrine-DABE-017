@@ -5,37 +5,46 @@ const swaggerUi = require('swagger-ui-express');
 const swaggerSpec = require('./docs/swagger');
 const apiRoutes = require('./routes/apiRoutes');
 const errorHandler = require('./middlewares/errorMiddleware');
-
-const provider = (process.env.DB_PROVIDER || 'json').toLowerCase();
+const { observabilityMiddleware, obterResumoRED } = require('./middlewares/observabilityMiddleware');
 const { prisma, inicializarBanco } = require('./config/database');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const provider = (process.env.DB_PROVIDER || 'json').toLowerCase();
 
-// 1. Middlewares globais
 app.use(cors());
 app.use(express.json());
-app.use(express.static(path.join(__dirname, '../public')));
 
-// 2. Documentação OpenAPI / Swagger UI
+// 1. Middleware de Logs Estruturados JSON + Coleta de Métricas RED
+app.use(observabilityMiddleware);
+
+// 2. Front-End estático e Documentação Swagger UI
+app.use(express.static(path.join(__dirname, '../public')));
 app.use('/docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 app.get('/docs/api.json', (req, res) => res.json(swaggerSpec));
 
-// 3. Healthcheck dinâmico (JSON ou PostgreSQL)
+// 3. Endpoint de Health Check + Métricas RED (200 OK ou 503 Service Unavailable)
 app.get('/health', async (req, res) => {
+  const basePayload = {
+    uptime_segundos: Math.floor(process.uptime()),
+    metricas_red: obterResumoRED(),
+    timestamp: new Date().toISOString()
+  };
+
   if (provider === 'postgres') {
     try {
       await prisma.$queryRaw`SELECT 1`;
       return res.status(200).json({
         status: 'UP',
         storage: 'POSTGRESQL (Prisma ORM)',
-        timestamp: new Date().toISOString()
+        ...basePayload
       });
     } catch (err) {
       return res.status(503).json({
         status: 'DOWN',
-        storage: 'POSTGRESQL',
-        erro: err.message
+        storage: 'POSTGRESQL (Prisma ORM)',
+        erro: err.message,
+        timestamp: new Date().toISOString()
       });
     }
   }
@@ -43,31 +52,29 @@ app.get('/health', async (req, res) => {
   return res.status(200).json({
     status: 'UP',
     storage: 'JSON_FILE (data/database.json)',
-    timestamp: new Date().toISOString()
+    ...basePayload
   });
 });
 
 // 4. Rotas Versionadas da API
-app.use('/api/v2', apiRoutes);
+app.use('/api/v1', apiRoutes);
 
-// 5. Middleware Global de Tratamento de Erros
+// 5. Tratamento Global de Erros
 app.use(errorHandler);
 
-// 6. Inicialização do Servidor
 async function bootstrap() {
   if (provider === 'postgres') {
     await inicializarBanco();
   }
-
   app.listen(PORT, () => {
-    console.log(`Persistência ativa: ${provider.toUpperCase()}`);
-    console.log(`Front-End:          http://localhost:${PORT}`);
-    console.log(`Swagger UI:         http://localhost:${PORT}/docs`);
-    console.log(`Health Check:       http://localhost:${PORT}/health`);
+    console.log(JSON.stringify({
+      timestamp: new Date().toISOString(),
+      level: 'INFO',
+      event: 'SERVER_STARTED',
+      port: PORT,
+      storage: provider.toUpperCase()
+    }));
   });
 }
 
-bootstrap().catch(err => {
-  console.error('Falha crítica ao iniciar o servidor:', err);
-  process.exit(1);
-});
+bootstrap();
